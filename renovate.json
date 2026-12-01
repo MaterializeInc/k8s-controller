@@ -12,6 +12,6 @@
   ],
   "reviewers": ["team:dependency-czars"],
   "constraints": {
-    "rust": "1.89.0"
+    "rust": "1.95.0"
   }
 }
