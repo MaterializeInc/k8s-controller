@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+### Changed
+
+* **Breaking:** `LeaderElection::with_lease` takes a shutdown future and
+  returns a `LeaseOutcome` instead of an `Option`. It stops waiting for the
+  lease when the shutdown future completes and, unlike dropping its future
+  and calling `release`, releases a lease taken by a request that was
+  already in flight. Pass `std::future::pending()` to keep the old
+  behavior.
+
+### Fixed
+
+* Each attempt to acquire the leadership lease is bounded by the renew
+  deadline. A request that never completed used to keep the candidate out
+  of the election for good.
+
 ## [0.15.0](https://github.com/MaterializeInc/k8s-controller/compare/v0.14.1...v0.14.2) - 2026-11-02
 
 ### Other

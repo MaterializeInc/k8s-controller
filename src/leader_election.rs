@@ -3,6 +3,7 @@ use std::future::Future;
 use std::pin::pin;
 use std::time::{Duration, Instant};
 
+use futures::FutureExt;
 use futures::future::{self, Either};
 use k8s_openapi::api::coordination::v1::{Lease, LeaseSpec};
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::MicroTime;
@@ -46,6 +47,19 @@ pub struct LeaderElection {
     lease_duration: Duration,
     renew_deadline: Duration,
     retry_period: Duration,
+}
+
+/// How a call to [`LeaderElection::with_lease`] ended.
+#[derive(Debug, PartialEq, Eq)]
+pub enum LeaseOutcome<T> {
+    /// The future ran to completion with this output while holding the
+    /// lease, which was then released.
+    Completed(T),
+    /// Leadership was lost, and the future was dropped.
+    Lost,
+    /// Shutdown was requested before the lease was acquired, so the future
+    /// never ran.
+    Shutdown,
 }
 
 impl LeaderElection {
@@ -96,19 +110,37 @@ impl LeaderElection {
     /// Wait until this instance holds the lease, then run `fut` while
     /// renewing the lease in the background.
     ///
-    /// If leadership is lost (because the lease could not be renewed in
-    /// time, or was taken over by another candidate), `fut` is dropped,
-    /// cancelling its work, and this method returns `None`. The caller
-    /// should then promptly either exit the process (letting Kubernetes
-    /// restart it) or rejoin the election by calling this method again.
-    /// Note that dropping `fut` cancels it cooperatively: work it has
-    /// spawned as separate tasks, or blocking code, is not cancelled. If
-    /// `fut` does such things, prefer exiting the process so that no work
-    /// outlives the lease.
-    ///
     /// If `fut` completes on its own, the lease is voluntarily released
     /// (handing leadership over immediately rather than making the other
-    /// candidates wait for it to expire) and its output is returned.
+    /// candidates wait for it to expire) and its output is returned in
+    /// [`LeaseOutcome::Completed`].
+    ///
+    /// If leadership is lost (because the lease could not be renewed in
+    /// time, or was taken over by another candidate), `fut` is dropped,
+    /// cancelling its work, and this method returns [`LeaseOutcome::Lost`].
+    /// The caller should then promptly either exit the process (letting
+    /// Kubernetes restart it) or rejoin the election by calling this method
+    /// again. Note that dropping `fut` cancels it cooperatively: work it
+    /// has spawned as separate tasks, or blocking code, is not cancelled.
+    /// If `fut` does such things, prefer exiting the process so that no
+    /// work outlives the lease.
+    ///
+    /// `shutdown` is for graceful shutdown (for instance, on receiving a
+    /// termination signal); pass [`std::future::pending`] if there is none.
+    /// If it completes before the lease is acquired, `fut` is never run and
+    /// this method returns [`LeaseOutcome::Shutdown`]. A request to acquire
+    /// the lease which is in flight at that point is given up to the retry
+    /// period to complete, so that a lease it takes is released rather than
+    /// left to expire. Prefer this to dropping the future returned by this
+    /// method, since a dropped request which was already sent can still
+    /// take the lease.
+    ///
+    /// Once `fut` is running, `shutdown` is no longer watched: `fut` must
+    /// itself complete on shutdown (for instance, by giving each controller
+    /// the same signal via `graceful_shutdown_on`), which lets it finish
+    /// its in-flight work before the lease is released. Since the lease
+    /// can be acquired just as `shutdown` completes, `fut` must also handle
+    /// being started after shutdown.
     ///
     /// To run a [`Controller`](crate::Controller) under a lease, pass its
     /// [`run`](crate::Controller::run) future; to have one lease guard
@@ -117,28 +149,31 @@ impl LeaderElection {
     ///
     /// ```ignore
     /// leader_election
-    ///     .with_lease(futures::future::join(controller_a.run(), controller_b.run()))
+    ///     .with_lease(
+    ///         shutdown,
+    ///         futures::future::join(controller_a.run(), controller_b.run()),
+    ///     )
     ///     .await;
     /// ```
     ///
-    /// During graceful shutdown (for instance, on receiving a termination
-    /// signal), drop the future returned by this method to stop its work,
-    /// then call [`release`](LeaderElection::release) on a clone of this
-    /// `LeaderElection` to hand leadership over immediately rather than
-    /// making the other replicas wait for the lease to expire.
-    ///
     /// Panics if the configured timings are inconsistent or the identity is
     /// empty.
-    pub async fn with_lease<F: Future>(&self, fut: F) -> Option<F::Output> {
-        let acquired_at = self.acquire().await;
+    pub async fn with_lease<S: Future, F: Future>(
+        &self,
+        shutdown: S,
+        fut: F,
+    ) -> LeaseOutcome<F::Output> {
+        let Some(acquired_at) = self.acquire(shutdown).await else {
+            return LeaseOutcome::Shutdown;
+        };
         let fut = pin!(fut);
         let lost = pin!(self.hold(acquired_at));
         match future::select(fut, lost).await {
             Either::Left((output, _)) => {
                 self.release().await;
-                Some(output)
+                LeaseOutcome::Completed(output)
             }
-            Either::Right(((), _)) => None,
+            Either::Right(((), _)) => LeaseOutcome::Lost,
         }
     }
 
@@ -165,12 +200,15 @@ impl LeaderElection {
 
     /// Wait until we hold the lease, returning the instant captured just
     /// before the request that acquired it was sent (the pessimistic time
-    /// from which renewal deadlines must be measured; see [`hold`]). Panics
-    /// if the configured timings are inconsistent or the identity is empty.
+    /// from which renewal deadlines must be measured; see [`hold`]).
+    /// Returns `None`, without holding the lease, if `shutdown` completes
+    /// first. Panics if the configured timings are inconsistent or the
+    /// identity is empty.
     ///
     /// [`hold`]: LeaderElection::hold
-    async fn acquire(&self) -> Instant {
+    async fn acquire(&self, shutdown: impl Future) -> Option<Instant> {
         self.validate();
+        let mut shutdown = pin!(shutdown);
         info!(
             lease_name = %self.lease_name,
             identity = %self.identity,
@@ -178,17 +216,59 @@ impl LeaderElection {
         );
         let mut observed = None;
         loop {
+            // checked before starting an attempt, so that an attempt which
+            // loses the race below is known to have been started
+            if shutdown.as_mut().now_or_never().is_some() {
+                return None;
+            }
             let started = Instant::now();
-            match self.try_acquire(&mut observed).await {
-                Ok(true) => {
+            let result = {
+                // A hung request must not keep us out of the election. If a
+                // timed-out request still takes the lease, the next attempt
+                // finds it held by us.
+                let attempt = pin!(tokio::time::timeout(
+                    self.renew_deadline,
+                    self.try_acquire(&mut observed),
+                ));
+                match future::select(attempt, shutdown.as_mut()).await {
+                    Either::Left((result, _)) => result,
+                    Either::Right((_, attempt)) => {
+                        // dropping the attempt would not stop a request
+                        // that was already sent from taking the lease, so
+                        // let it land (within reason) and release whatever
+                        // it took. both steps are bounded so that an
+                        // unreachable API server can't hang shutdown
+                        let result = tokio::time::timeout(self.retry_period, attempt).await;
+                        if !matches!(result, Ok(Ok(Ok(false))))
+                            && tokio::time::timeout(self.retry_period, self.release())
+                                .await
+                                .is_err()
+                        {
+                            warn!(
+                                lease_name = %self.lease_name,
+                                "timed out releasing leadership lease during shutdown",
+                            );
+                        }
+                        return None;
+                    }
+                }
+            };
+            match result {
+                Err(_) => {
+                    warn!(
+                        lease_name = %self.lease_name,
+                        "attempt to acquire leadership lease did not complete within the renew deadline",
+                    );
+                }
+                Ok(Ok(true)) => {
                     info!(
                         lease_name = %self.lease_name,
                         identity = %self.identity,
                         "acquired leadership lease",
                     );
-                    return started;
+                    return Some(started);
                 }
-                Ok(false) => {
+                Ok(Ok(false)) => {
                     debug!(
                         lease_name = %self.lease_name,
                         "leadership lease is held by another candidate",
@@ -197,7 +277,7 @@ impl LeaderElection {
                 // a 401 or 403 will never resolve on its own; it almost
                 // always means the service account is missing RBAC
                 // permissions on leases, so log it more loudly
-                Err(kube::Error::Api(e)) if e.code == 401 || e.code == 403 => {
+                Ok(Err(kube::Error::Api(e))) if e.code == 401 || e.code == 403 => {
                     error!(
                         error = %e,
                         lease_name = %self.lease_name,
@@ -206,7 +286,7 @@ impl LeaderElection {
                          permissions on leases in coordination.k8s.io",
                     );
                 }
-                Err(e) => {
+                Ok(Err(e)) => {
                     warn!(
                         error = %e,
                         source = e.source(),
@@ -219,7 +299,10 @@ impl LeaderElection {
             // bound separately because holding a `ThreadRng` (which is not
             // `Send`) across the await point would make this future `!Send`
             let jitter = rng().random_range(1.0..1.5);
-            tokio::time::sleep(self.retry_period.mul_f64(jitter)).await;
+            let sleep = pin!(tokio::time::sleep(self.retry_period.mul_f64(jitter)));
+            if let Either::Right(_) = future::select(sleep, shutdown.as_mut()).await {
+                return None;
+            }
         }
     }
 
@@ -374,12 +457,12 @@ impl LeaderElection {
 
     /// Voluntarily release the lease if we hold it, allowing another
     /// candidate to take it over immediately rather than waiting for it to
-    /// expire. Call this during graceful shutdown, after the controller has
-    /// stopped reconciling (for instance, after the future returned by
-    /// [`with_lease`](LeaderElection::with_lease) has been dropped in
-    /// response to a termination signal). This is best-effort: errors
-    /// are logged and ignored, since the lease will expire on its own
-    /// regardless.
+    /// expire. [`with_lease`](LeaderElection::with_lease) does this itself
+    /// when its future completes or shutdown is requested, so this is only
+    /// needed after dropping the future it returns instead, once the
+    /// controller has stopped reconciling. This is
+    /// best-effort: errors are logged and ignored, since the lease will
+    /// expire on its own regardless.
     pub async fn release(&self) {
         match self.try_release().await {
             Ok(true) => {
@@ -469,7 +552,157 @@ fn released_spec(prev: &LeaseSpec) -> LeaseSpec {
 
 #[cfg(test)]
 mod tests {
+    use std::convert::Infallible;
+    use std::sync::{Arc, Mutex};
+
+    use kube::client::Body;
+    use serde_json::{Value, json};
+    use tokio::sync::oneshot;
+
     use super::*;
+    use crate::test_util::block_on;
+
+    /// A stand-in API server holding a single lease.
+    #[derive(Clone, Default)]
+    struct LeaseServer {
+        lease: Arc<Mutex<Option<Value>>>,
+        /// Notified when a write arrives, which is then applied only after
+        /// yielding, so that a test can act while the write is in flight.
+        write_started: Arc<Mutex<Option<oneshot::Sender<()>>>>,
+        /// Makes the next request never receive a response.
+        hang_next: Arc<Mutex<bool>>,
+    }
+
+    impl LeaseServer {
+        fn held_by(holder: &str) -> Self {
+            let server = Self::default();
+            *server.lease.lock().unwrap() = Some(json!({
+                "apiVersion": "coordination.k8s.io/v1",
+                "kind": "Lease",
+                "metadata": {"name": "lease"},
+                "spec": {"holderIdentity": holder},
+            }));
+            server
+        }
+
+        fn holder(&self) -> Option<String> {
+            let lease = self.lease.lock().unwrap();
+            lease.as_ref()?["spec"]["holderIdentity"]
+                .as_str()
+                .map(str::to_owned)
+        }
+
+        fn leader_election(&self) -> LeaderElection {
+            let server = self.clone();
+            let service = tower::service_fn(move |req: http::Request<Body>| {
+                let server = server.clone();
+                async move {
+                    if std::mem::take(&mut *server.hang_next.lock().unwrap()) {
+                        future::pending::<()>().await;
+                    }
+                    let method = req.method().clone();
+                    let bytes = req.into_body().collect_bytes().await.unwrap();
+                    let (status, response) = if method == http::Method::GET {
+                        match server.lease.lock().unwrap().clone() {
+                            Some(lease) => (200, lease),
+                            None => (
+                                404,
+                                json!({
+                                    "apiVersion": "v1",
+                                    "kind": "Status",
+                                    "status": "Failure",
+                                    "message": "not found",
+                                    "reason": "NotFound",
+                                    "code": 404,
+                                }),
+                            ),
+                        }
+                    } else {
+                        let write_started = server.write_started.lock().unwrap().take();
+                        if let Some(write_started) = write_started {
+                            write_started.send(()).unwrap();
+                            tokio::task::yield_now().await;
+                        }
+                        let lease: Value = serde_json::from_slice(&bytes).unwrap();
+                        *server.lease.lock().unwrap() = Some(lease.clone());
+                        (200, lease)
+                    };
+                    let response = http::Response::builder()
+                        .status(status)
+                        .header("content-type", "application/json")
+                        .body(Body::from(serde_json::to_vec(&response).unwrap()))
+                        .unwrap();
+                    Ok::<_, Infallible>(response)
+                }
+            });
+            LeaderElection::new(Client::new(service, "default"), "default", "lease", "us")
+        }
+    }
+
+    #[test]
+    fn with_lease_runs_and_releases() {
+        let server = LeaseServer::default();
+        let outcome = block_on(async {
+            server
+                .leader_election()
+                .with_lease(future::pending::<()>(), async { server.holder() })
+                .await
+        });
+        assert_eq!(outcome, LeaseOutcome::Completed(Some("us".to_owned())));
+        assert_eq!(server.holder(), None);
+    }
+
+    #[test]
+    fn with_lease_retries_after_hung_acquire_request() {
+        let server = LeaseServer::default();
+        *server.hang_next.lock().unwrap() = true;
+        let outcome = block_on(async {
+            server
+                .leader_election()
+                .with_renew_deadline(Duration::from_millis(50))
+                .with_retry_period(Duration::from_millis(10))
+                .with_lease(future::pending::<()>(), async { server.holder() })
+                .await
+        });
+        assert_eq!(outcome, LeaseOutcome::Completed(Some("us".to_owned())));
+    }
+
+    #[test]
+    fn with_lease_stops_waiting_on_shutdown() {
+        let server = LeaseServer::held_by("them");
+        let (shutdown, shutdown_requested) = oneshot::channel::<()>();
+        let outcome = block_on(async {
+            let leader_election = server.leader_election();
+            let mut waiting = pin!(leader_election.with_lease(shutdown_requested, async {}));
+            // the lease is held, so this leaves it sleeping between attempts
+            for _ in 0..10 {
+                assert!(waiting.as_mut().now_or_never().is_none());
+                tokio::task::yield_now().await;
+            }
+            shutdown.send(()).unwrap();
+            waiting.await
+        });
+        assert_eq!(outcome, LeaseOutcome::Shutdown);
+        assert_eq!(server.holder(), Some("them".to_owned()));
+    }
+
+    #[test]
+    fn with_lease_releases_lease_taken_during_shutdown() {
+        let server = LeaseServer::default();
+        let (write_started, shutdown) = oneshot::channel();
+        *server.write_started.lock().unwrap() = Some(write_started);
+        let outcome = block_on(async {
+            server
+                .leader_election()
+                .with_lease(shutdown, async {})
+                .await
+        });
+        assert_eq!(outcome, LeaseOutcome::Shutdown);
+        // the write that was in flight landed, and was then released
+        let lease = server.lease.lock().unwrap().clone().unwrap();
+        assert_eq!(lease["spec"]["leaseTransitions"], 0);
+        assert_eq!(server.holder(), None);
+    }
 
     fn now() -> Timestamp {
         "2026-07-22T00:00:00Z".parse().unwrap()

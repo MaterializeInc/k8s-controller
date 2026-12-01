@@ -216,7 +216,10 @@
 //!         context.clone(),
 //!         watcher::Config::default(),
 //!     );
-//!     leader_election.with_lease(controller.run()).await;
+//!     leader_election
+//!         // see below for stopping on a shutdown signal instead
+//!         .with_lease(std::future::pending::<()>(), controller.run())
+//!         .await;
 //!     // leadership was lost; the controller has been stopped, and we loop
 //!     // to rejoin the election. Exiting the process (and letting
 //!     // Kubernetes restart it) works too, and is preferable if your
@@ -229,11 +232,16 @@
 //! A process that runs several controllers should usually guard them all
 //! with a single lease, rather than electing a separate leader per
 //! controller (which could scatter the controllers across replicas). Use
-//! [`LeaderElection::with_lease`] with a future that runs all of them:
+//! [`LeaderElection::with_lease`] with a future that runs all of them.
+//! This example also shuts down gracefully: on `shutdown`, a replica
+//! waiting for the lease stops waiting, and the leader finishes its
+//! in-flight reconciles and then releases the lease, rather than leaving
+//! the other replicas to wait for it to expire.
 //!
 //! ```no_run
 //! # use std::collections::BTreeSet;
 //! # use std::sync::{Arc, Mutex};
+//! # use futures::FutureExt;
 //! # use k8s_openapi::api::core::v1::Pod;
 //! # use kube::{Config, Client};
 //! # use kube_runtime::controller::Action;
@@ -263,23 +271,33 @@
 //! #     "pod-counter",
 //! #     &std::env::var("HOSTNAME").unwrap(),
 //! # );
+//! # let termination_signal = std::future::pending::<()>();
+//! // any future which completes when the process should shut down
+//! let shutdown = termination_signal.shared();
 //! let controller_a = k8s_controller::Controller::namespaced(
 //!     kube_client.clone(),
 //!     PodCounter::default(),
 //!     "namespace-a",
 //!     watcher::Config::default(),
-//! );
+//! )
+//! .with_controller(|controller| controller.graceful_shutdown_on(shutdown.clone()));
 //! let controller_b = k8s_controller::Controller::namespaced(
 //!     kube_client.clone(),
 //!     PodCounter::default(),
 //!     "namespace-b",
 //!     watcher::Config::default(),
-//! );
-//! leader_election
-//!     .with_lease(futures::future::join(controller_a.run(), controller_b.run()))
+//! )
+//! .with_controller(|controller| controller.graceful_shutdown_on(shutdown.clone()));
+//! let outcome = leader_election
+//!     .with_lease(
+//!         shutdown,
+//!         futures::future::join(controller_a.run(), controller_b.run()),
+//!     )
 //!     .await;
-//! // leadership was lost; both controllers have been stopped
-//! std::process::exit(1);
+//! if matches!(outcome, k8s_controller::LeaseOutcome::Lost) {
+//!     // both controllers have been stopped
+//!     std::process::exit(1);
+//! }
 //! # }
 //! ```
 //!
@@ -399,7 +417,7 @@ mod prometheus;
 mod test_util;
 
 pub use controller::{Context, Controller, Error};
-pub use leader_election::LeaderElection;
+pub use leader_election::{LeaderElection, LeaseOutcome};
 pub use observe::{
     Outcome, Phase, ReconcileObserver, ReconcileRecord, Step, StepRecord, TraceMetadata,
 };
