@@ -2,7 +2,7 @@
 name = "k8s-controller"
 version = "0.15.0"
 edition = "2024"
-rust-version = "1.89.0"
+rust-version = "1.95.0"
 
 description = "lightweight framework for writing kubernetes controllers"
 repository = "https://github.com/MaterializeInc/k8s-controller"
@@ -16,8 +16,8 @@ futures = "0.3"
 # no version feature is enabled here; the final binary crate is responsible
 # for enabling one, as described in the k8s-openapi docs
 k8s-openapi = { version = "0.29.0", default-features = false }
-kube = { version = "5.0.0", default-features = false, features = ["client"] }
-kube-runtime = "5.0.0"
+kube = { version = "5.2.0", default-features = false, features = ["client"] }
+kube-runtime = "5.2.0"
 prometheus = { version = "0.14", default-features = false, optional = true }
 rand = "0.10.3"
 serde = "1"
