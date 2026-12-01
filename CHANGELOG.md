@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+## [0.16.0](https://github.com/MaterializeInc/k8s-controller/compare/v0.15.0...v0.16.0) - 2026-12-01
+
+### Added
+
+- [**breaking**] make with_lease shutdown-aware
+
+### Fixed
+
+- bound each attempt to acquire the leadership lease
+
+### Other
+
+- bump kube to 5.2.0 and MSRV to 1.95.0
+
 ### Changed
 
 * **Breaking:** `LeaderElection::with_lease` takes a shutdown future and
