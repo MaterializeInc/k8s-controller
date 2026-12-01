@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## [0.17.0](https://github.com/MaterializeInc/k8s-controller/compare/v0.16.0...v0.17.0) - 2026-12-01
+
+### Fixed
+
+- [**breaking**] don't remove finalizer on reschedule
+
 ### Changed
 
 * **Breaking:** the finalizer is only removed when `Context::cleanup` returns
