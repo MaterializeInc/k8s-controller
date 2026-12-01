@@ -223,7 +223,13 @@ impl LeaderElection {
             }
             let started = Instant::now();
             let result = {
-                let attempt = pin!(self.try_acquire(&mut observed));
+                // A hung request must not keep us out of the election. If a
+                // timed-out request still takes the lease, the next attempt
+                // finds it held by us.
+                let attempt = pin!(tokio::time::timeout(
+                    self.renew_deadline,
+                    self.try_acquire(&mut observed),
+                ));
                 match future::select(attempt, shutdown.as_mut()).await {
                     Either::Left((result, _)) => result,
                     Either::Right((_, attempt)) => {
@@ -233,7 +239,7 @@ impl LeaderElection {
                         // it took. both steps are bounded so that an
                         // unreachable API server can't hang shutdown
                         let result = tokio::time::timeout(self.retry_period, attempt).await;
-                        if !matches!(result, Ok(Ok(false)))
+                        if !matches!(result, Ok(Ok(Ok(false))))
                             && tokio::time::timeout(self.retry_period, self.release())
                                 .await
                                 .is_err()
@@ -248,7 +254,13 @@ impl LeaderElection {
                 }
             };
             match result {
-                Ok(true) => {
+                Err(_) => {
+                    warn!(
+                        lease_name = %self.lease_name,
+                        "attempt to acquire leadership lease did not complete within the renew deadline",
+                    );
+                }
+                Ok(Ok(true)) => {
                     info!(
                         lease_name = %self.lease_name,
                         identity = %self.identity,
@@ -256,7 +268,7 @@ impl LeaderElection {
                     );
                     return Some(started);
                 }
-                Ok(false) => {
+                Ok(Ok(false)) => {
                     debug!(
                         lease_name = %self.lease_name,
                         "leadership lease is held by another candidate",
@@ -265,7 +277,7 @@ impl LeaderElection {
                 // a 401 or 403 will never resolve on its own; it almost
                 // always means the service account is missing RBAC
                 // permissions on leases, so log it more loudly
-                Err(kube::Error::Api(e)) if e.code == 401 || e.code == 403 => {
+                Ok(Err(kube::Error::Api(e))) if e.code == 401 || e.code == 403 => {
                     error!(
                         error = %e,
                         lease_name = %self.lease_name,
@@ -274,7 +286,7 @@ impl LeaderElection {
                          permissions on leases in coordination.k8s.io",
                     );
                 }
-                Err(e) => {
+                Ok(Err(e)) => {
                     warn!(
                         error = %e,
                         source = e.source(),
@@ -557,6 +569,8 @@ mod tests {
         /// Notified when a write arrives, which is then applied only after
         /// yielding, so that a test can act while the write is in flight.
         write_started: Arc<Mutex<Option<oneshot::Sender<()>>>>,
+        /// Makes the next request never receive a response.
+        hang_next: Arc<Mutex<bool>>,
     }
 
     impl LeaseServer {
@@ -583,6 +597,9 @@ mod tests {
             let service = tower::service_fn(move |req: http::Request<Body>| {
                 let server = server.clone();
                 async move {
+                    if std::mem::take(&mut *server.hang_next.lock().unwrap()) {
+                        future::pending::<()>().await;
+                    }
                     let method = req.method().clone();
                     let bytes = req.into_body().collect_bytes().await.unwrap();
                     let (status, response) = if method == http::Method::GET {
@@ -633,6 +650,21 @@ mod tests {
         });
         assert_eq!(outcome, LeaseOutcome::Completed(Some("us".to_owned())));
         assert_eq!(server.holder(), None);
+    }
+
+    #[test]
+    fn with_lease_retries_after_hung_acquire_request() {
+        let server = LeaseServer::default();
+        *server.hang_next.lock().unwrap() = true;
+        let outcome = block_on(async {
+            server
+                .leader_election()
+                .with_renew_deadline(Duration::from_millis(50))
+                .with_retry_period(Duration::from_millis(10))
+                .with_lease(future::pending::<()>(), async { server.holder() })
+                .await
+        });
+        assert_eq!(outcome, LeaseOutcome::Completed(Some("us".to_owned())));
     }
 
     #[test]
