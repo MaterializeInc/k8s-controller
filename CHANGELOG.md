@@ -16,6 +16,9 @@
   retries back off, up to the retry period.
 * After a renewal that takes longer than the retry period, the leader
   renews once to catch up, rather than once for every retry period missed.
+* The leader renews the lease without reading it first, halving the
+  requests per renewal. It reads the lease again only after a renewal
+  fails.
 
 ### Fixed
 
