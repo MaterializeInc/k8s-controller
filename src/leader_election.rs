@@ -11,6 +11,7 @@ use k8s_openapi::jiff::Timestamp;
 use kube::Client;
 use kube::api::{Api, ObjectMeta, PostParams};
 use rand::{RngExt, rng};
+use tokio::time::MissedTickBehavior;
 use tracing::{debug, error, info, warn};
 
 /// Lease-based leader election, allowing multiple replicas of a controller
@@ -47,6 +48,7 @@ pub struct LeaderElection {
     lease_duration: Duration,
     renew_deadline: Duration,
     retry_period: Duration,
+    renew_request_timeout: Option<Duration>,
 }
 
 /// How a call to [`LeaderElection::with_lease`] ended.
@@ -76,6 +78,7 @@ impl LeaderElection {
             lease_duration: Duration::from_secs(15),
             renew_deadline: Duration::from_secs(10),
             retry_period: Duration::from_secs(2),
+            renew_request_timeout: None,
         }
     }
 
@@ -105,6 +108,22 @@ impl LeaderElection {
     pub fn with_retry_period(mut self, retry_period: Duration) -> Self {
         self.retry_period = retry_period;
         self
+    }
+
+    /// Sets how long the leader waits for each attempt to renew the lease
+    /// before retrying. Defaults to half the difference between the renew
+    /// deadline and the retry period, which leaves time for a second
+    /// attempt after one that hangs as long as the retry period is less
+    /// than half the renew deadline. An attempt never runs past the renew
+    /// deadline, whatever this is set to.
+    pub fn with_renew_request_timeout(mut self, renew_request_timeout: Duration) -> Self {
+        self.renew_request_timeout = Some(renew_request_timeout);
+        self
+    }
+
+    fn renew_request_timeout(&self) -> Duration {
+        self.renew_request_timeout
+            .unwrap_or_else(|| self.renew_deadline.saturating_sub(self.retry_period) / 2)
     }
 
     /// Wait until this instance holds the lease, then run `fut` while
@@ -382,22 +401,38 @@ impl LeaderElection {
     /// their takeover time.
     async fn hold(&self, mut last_renew: Instant) {
         let mut interval = tokio::time::interval(self.retry_period);
+        // retry once right after a slow attempt, rather than once for every
+        // tick it missed
+        interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
         // the first tick completes immediately, and the lease was just
         // renewed by acquiring it
         interval.tick().await;
         loop {
             // an interval (rather than a sleep) keeps renewals at a
             // consistent cadence even when an attempt is slow, rather than
-            // eating into the renew deadline budget between attempts
-            interval.tick().await;
-            // bound each attempt by the time remaining until the renew
-            // deadline, so that a hung request (the kube client's default
-            // read timeout is much longer than the deadline) can't keep us
-            // acting as leader after another candidate may have taken over
+            // eating into the renew deadline budget between attempts. the
+            // wait is bounded so that we give up at the renew deadline
+            // rather than at the first tick after it
+            let remaining = self.renew_deadline.saturating_sub(last_renew.elapsed());
+            if tokio::time::timeout(remaining, interval.tick())
+                .await
+                .is_err()
+            {
+                break;
+            }
+            // never let an attempt run past the renew deadline, so that a
+            // hung request (the kube client's default read timeout is much
+            // longer than the deadline) can't keep us acting as leader
+            // after another candidate may have taken over
             let remaining = self.renew_deadline.saturating_sub(last_renew.elapsed());
             let started = Instant::now();
-            match tokio::time::timeout(remaining, self.renew()).await {
-                Ok(Ok(true)) => last_renew = started,
+            match tokio::time::timeout(self.renew_request_timeout().min(remaining), self.renew())
+                .await
+            {
+                Ok(Ok(true)) => {
+                    last_renew = started;
+                    continue;
+                }
                 Ok(Ok(false)) => {
                     warn!(
                         lease_name = %self.lease_name,
@@ -413,25 +448,23 @@ impl LeaderElection {
                         lease_name = %self.lease_name,
                         "failed to renew leadership lease",
                     );
-                    if last_renew.elapsed() >= self.renew_deadline {
-                        warn!(
-                            lease_name = %self.lease_name,
-                            identity = %self.identity,
-                            "failed to renew leadership lease within the renew deadline; giving up leadership",
-                        );
-                        return;
-                    }
                 }
                 Err(_) => {
                     warn!(
                         lease_name = %self.lease_name,
-                        identity = %self.identity,
-                        "leadership lease renewal did not complete within the renew deadline; giving up leadership",
+                        "attempt to renew leadership lease timed out",
                     );
-                    return;
                 }
             }
+            if last_renew.elapsed() >= self.renew_deadline {
+                break;
+            }
         }
+        warn!(
+            lease_name = %self.lease_name,
+            identity = %self.identity,
+            "failed to renew leadership lease within the renew deadline; giving up leadership",
+        );
     }
 
     /// Try once to renew the lease, returning whether we still hold it.
@@ -665,6 +698,44 @@ mod tests {
                 .await
         });
         assert_eq!(outcome, LeaseOutcome::Completed(Some("us".to_owned())));
+    }
+
+    #[test]
+    fn with_lease_retries_after_hung_renew_request() {
+        let server = LeaseServer::default();
+        let renew_deadline = Duration::from_millis(500);
+        let outcome = block_on(async {
+            server
+                .leader_election()
+                .with_renew_deadline(renew_deadline)
+                .with_retry_period(Duration::from_millis(10))
+                .with_lease(future::pending::<()>(), async {
+                    *server.hang_next.lock().unwrap() = true;
+                    tokio::time::sleep(renew_deadline * 2).await;
+                })
+                .await
+        });
+        assert_eq!(outcome, LeaseOutcome::Completed(()));
+    }
+
+    #[test]
+    fn with_lease_gives_up_at_renew_deadline_after_hung_renew_request() {
+        let server = LeaseServer::default();
+        let retry_period = Duration::from_millis(400);
+        let outcome = block_on(async {
+            server
+                .leader_election()
+                .with_renew_deadline(Duration::from_millis(500))
+                .with_retry_period(retry_period)
+                .with_lease(future::pending::<()>(), async {
+                    *server.hang_next.lock().unwrap() = true;
+                    // outlasts the tick after the hung attempt, which falls
+                    // past the deadline and must not be waited for
+                    tokio::time::sleep(retry_period * 2).await;
+                })
+                .await
+        });
+        assert_eq!(outcome, LeaseOutcome::Lost);
     }
 
     #[test]
