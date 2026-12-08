@@ -24,6 +24,9 @@
 
 * The leader gives up leadership at the renew deadline, rather than at the
   first renewal attempt after it.
+* `LeaderElection::with_lease` bounds the release of the lease, once its
+  future completes, by the renew deadline. A request that never completed
+  used to keep it from returning.
 
 ## [0.17.0](https://github.com/MaterializeInc/k8s-controller/compare/v0.16.0...v0.17.0) - 2026-12-01
 
