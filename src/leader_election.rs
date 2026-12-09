@@ -190,7 +190,17 @@ impl LeaderElection {
         let lost = pin!(self.hold(lease, acquired_at));
         match future::select(fut, lost).await {
             Either::Left((output, _)) => {
-                self.release().await;
+                // A hung request must not keep the caller from exiting or
+                // rejoining the election. The lease expires on its own.
+                if tokio::time::timeout(self.renew_deadline, self.release())
+                    .await
+                    .is_err()
+                {
+                    warn!(
+                        lease_name = %self.lease_name,
+                        "releasing leadership lease did not complete within the renew deadline",
+                    );
+                }
                 LeaseOutcome::Completed(output)
             }
             Either::Right(((), _)) => LeaseOutcome::Lost,
@@ -785,6 +795,23 @@ mod tests {
                 .await
         });
         assert_eq!(outcome, LeaseOutcome::Completed(Some("us".to_owned())));
+    }
+
+    #[test]
+    fn with_lease_returns_after_hung_release_request() {
+        let server = LeaseServer::default();
+        let outcome = block_on(async {
+            server
+                .leader_election()
+                .with_renew_deadline(Duration::from_millis(50))
+                .with_retry_period(Duration::from_millis(10))
+                .with_lease(future::pending::<()>(), async {
+                    *server.hang_next.lock().unwrap() = true;
+                })
+                .await
+        });
+        assert_eq!(outcome, LeaseOutcome::Completed(()));
+        assert_eq!(server.holder(), Some("us".to_owned()));
     }
 
     #[test]
