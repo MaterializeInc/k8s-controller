@@ -183,11 +183,11 @@ impl LeaderElection {
         shutdown: S,
         fut: F,
     ) -> LeaseOutcome<F::Output> {
-        let Some(acquired_at) = self.acquire(shutdown).await else {
+        let Some((lease, acquired_at)) = self.acquire(shutdown).await else {
             return LeaseOutcome::Shutdown;
         };
         let fut = pin!(fut);
-        let lost = pin!(self.hold(acquired_at));
+        let lost = pin!(self.hold(lease, acquired_at));
         match future::select(fut, lost).await {
             Either::Left((output, _)) => {
                 self.release().await;
@@ -222,15 +222,16 @@ impl LeaderElection {
             .expect("lease_duration must be at most i32::MAX seconds")
     }
 
-    /// Wait until we hold the lease, returning the instant captured just
-    /// before the request that acquired it was sent (the pessimistic time
-    /// from which renewal deadlines must be measured; see [`hold`]).
+    /// Wait until we hold the lease, returning it as written along with
+    /// the instant captured just before the request that acquired it was
+    /// sent (the pessimistic time from which renewal deadlines must be
+    /// measured; see [`hold`]).
     /// Returns `None`, without holding the lease, if `shutdown` completes
     /// first. Panics if the configured timings are inconsistent or the
     /// identity is empty.
     ///
     /// [`hold`]: LeaderElection::hold
-    async fn acquire(&self, shutdown: impl Future) -> Option<Instant> {
+    async fn acquire(&self, shutdown: impl Future) -> Option<(Lease, Instant)> {
         self.validate();
         let mut shutdown = pin!(shutdown);
         info!(
@@ -263,7 +264,7 @@ impl LeaderElection {
                         // it took. both steps are bounded so that an
                         // unreachable API server can't hang shutdown
                         let result = tokio::time::timeout(self.retry_period, attempt).await;
-                        if !matches!(result, Ok(Ok(Ok(false))))
+                        if !matches!(result, Ok(Ok(Ok(None))))
                             && tokio::time::timeout(self.retry_period, self.release())
                                 .await
                                 .is_err()
@@ -284,15 +285,15 @@ impl LeaderElection {
                         "attempt to acquire leadership lease did not complete within the renew deadline",
                     );
                 }
-                Ok(Ok(true)) => {
+                Ok(Ok(Some(lease))) => {
                     info!(
                         lease_name = %self.lease_name,
                         identity = %self.identity,
                         "acquired leadership lease",
                     );
-                    return Some(started);
+                    return Some((lease, started));
                 }
-                Ok(Ok(false)) => {
+                Ok(Ok(None)) => {
                     debug!(
                         lease_name = %self.lease_name,
                         "leadership lease is held by another candidate",
@@ -330,13 +331,14 @@ impl LeaderElection {
         }
     }
 
-    /// Try once to acquire the lease, returning whether we now hold it.
+    /// Try once to acquire the lease, returning it as written if we now
+    /// hold it.
     /// `observed` tracks the last seen state of the lease and when we saw
     /// it, so that expiry is measured against our own clock.
     async fn try_acquire(
         &self,
         observed: &mut Option<(LeaseSpec, Instant)>,
-    ) -> Result<bool, kube::Error> {
+    ) -> Result<Option<Lease>, kube::Error> {
         let Some(mut lease) = self.api.get_opt(&self.lease_name).await? else {
             let lease = Lease {
                 metadata: ObjectMeta {
@@ -351,9 +353,9 @@ impl LeaderElection {
                 )),
             };
             return match self.api.create(&PostParams::default(), &lease).await {
-                Ok(_) => Ok(true),
+                Ok(lease) => Ok(Some(lease)),
                 // another candidate created the lease first
-                Err(kube::Error::Api(e)) if e.code == 409 => Ok(false),
+                Err(kube::Error::Api(e)) if e.code == 409 => Ok(None),
                 Err(e) => Err(e),
             };
         };
@@ -367,11 +369,11 @@ impl LeaderElection {
         if !held_by_us && holder.is_some() {
             if observed.as_ref().is_none_or(|(last, _)| *last != spec) {
                 *observed = Some((spec, Instant::now()));
-                return Ok(false);
+                return Ok(None);
             }
             let (_, observed_at) = observed.as_ref().unwrap();
             if observed_at.elapsed() < self.lease_duration {
-                return Ok(false);
+                return Ok(None);
             }
             // the holder has failed to renew the lease for a full
             // lease_duration, so we can take it over
@@ -389,22 +391,24 @@ impl LeaderElection {
             .replace(&self.lease_name, &PostParams::default(), &lease)
             .await
         {
-            Ok(_) => Ok(true),
-            Err(kube::Error::Api(e)) if e.code == 409 => Ok(false),
+            Ok(lease) => Ok(Some(lease)),
+            Err(kube::Error::Api(e)) if e.code == 409 => Ok(None),
             Err(e) => Err(e),
         }
     }
 
     /// Renew the lease until we lose it, then return. Only call this while
-    /// holding the lease. `last_renew` must be an instant captured *before*
-    /// the request that last renewed (or acquired) the lease was sent.
+    /// holding the lease. `lease` must be the lease as returned by the
+    /// request that acquired it, and `last_renew` an instant captured
+    /// *before* that request was sent.
     ///
     /// Renewals are measured from before their request is sent: other
     /// candidates start their takeover clocks when they observe the written
     /// lease, which can happen well before we receive the response, so
     /// measuring from the response could extend our renew deadline past
     /// their takeover time.
-    async fn hold(&self, mut last_renew: Instant) {
+    async fn hold(&self, lease: Lease, mut last_renew: Instant) {
+        let mut written = Some(lease);
         let mut interval = tokio::time::interval(self.retry_period);
         // retry once right after a slow attempt, rather than once for every
         // tick it missed
@@ -434,8 +438,11 @@ impl LeaderElection {
             // hung request (the kube client's default read timeout is much
             // longer than the deadline) can't keep us acting as leader
             // after another candidate may have taken over
-            match tokio::time::timeout(self.renew_request_timeout().min(remaining), self.renew())
-                .await
+            match tokio::time::timeout(
+                self.renew_request_timeout().min(remaining),
+                self.renew(&mut written),
+            )
+            .await
             {
                 Ok(Ok(true)) => {
                     last_renew = started;
@@ -481,24 +488,44 @@ impl LeaderElection {
     }
 
     /// Try once to renew the lease, returning whether we still hold it.
-    async fn renew(&self) -> Result<bool, kube::Error> {
-        let Some(mut lease) = self.api.get_opt(&self.lease_name).await? else {
-            return Ok(false);
-        };
-        let spec = lease.spec.take().unwrap_or_default();
-        if spec.holder_identity.as_deref() != Some(self.identity.as_str()) {
-            return Ok(false);
+    /// `written` is the lease as returned by our last write, which lets the
+    /// renewal skip reading it unless the write conflicts. It is left empty
+    /// if the write does not succeed, so that the next attempt reads it.
+    async fn renew(&self, written: &mut Option<Lease>) -> Result<bool, kube::Error> {
+        let mut unchanged = written.take();
+        loop {
+            let skipped_read = unchanged.is_some();
+            let mut lease = match unchanged.take() {
+                Some(lease) => lease,
+                None => match self.api.get_opt(&self.lease_name).await? {
+                    Some(lease) => lease,
+                    None => return Ok(false),
+                },
+            };
+            let spec = lease.spec.take().unwrap_or_default();
+            if spec.holder_identity.as_deref() != Some(self.identity.as_str()) {
+                return Ok(false);
+            }
+            lease.spec = Some(next_spec(
+                &self.identity,
+                self.lease_duration_seconds(),
+                Some(&spec),
+                Timestamp::now(),
+            ));
+            match self
+                .api
+                .replace(&self.lease_name, &PostParams::default(), &lease)
+                .await
+            {
+                // the lease changed or was deleted since our last write, so
+                // read it now to notice in this attempt rather than the next
+                Err(kube::Error::Api(e)) if matches!(e.code, 404 | 409) && skipped_read => {}
+                result => {
+                    *written = Some(result?);
+                    return Ok(true);
+                }
+            }
         }
-        lease.spec = Some(next_spec(
-            &self.identity,
-            self.lease_duration_seconds(),
-            Some(&spec),
-            Timestamp::now(),
-        ));
-        self.api
-            .replace(&self.lease_name, &PostParams::default(), &lease)
-            .await?;
-        Ok(true)
     }
 
     /// Voluntarily release the lease if we hold it, allowing another
@@ -627,6 +654,23 @@ mod tests {
         fail_next: Arc<Mutex<bool>>,
     }
 
+    fn status(code: u16, reason: &str) -> Value {
+        json!({
+            "apiVersion": "v1",
+            "kind": "Status",
+            "status": "Failure",
+            "message": reason,
+            "reason": reason,
+            "code": code,
+        })
+    }
+
+    fn resource_version(lease: &Value) -> u64 {
+        lease["metadata"]["resourceVersion"]
+            .as_str()
+            .map_or(0, |version| version.parse().unwrap())
+    }
+
     impl LeaseServer {
         fn held_by(holder: &str) -> Self {
             let server = Self::default();
@@ -644,6 +688,15 @@ mod tests {
             lease.as_ref()?["spec"]["holderIdentity"]
                 .as_str()
                 .map(str::to_owned)
+        }
+
+        /// Sets the holder as another client would, changing the lease's
+        /// resource version.
+        fn set_holder(&self, holder: &str) {
+            let mut lease = self.lease.lock().unwrap();
+            let lease = lease.as_mut().unwrap();
+            lease["spec"]["holderIdentity"] = json!(holder);
+            lease["metadata"]["resourceVersion"] = json!((resource_version(lease) + 1).to_string());
         }
 
         fn leader_election(&self) -> LeaderElection {
@@ -665,31 +718,11 @@ mod tests {
                     let bytes = req.into_body().collect_bytes().await.unwrap();
                     let (status, response) =
                         if std::mem::take(&mut *server.fail_next.lock().unwrap()) {
-                            (
-                                500,
-                                json!({
-                                    "apiVersion": "v1",
-                                    "kind": "Status",
-                                    "status": "Failure",
-                                    "message": "internal error",
-                                    "reason": "InternalError",
-                                    "code": 500,
-                                }),
-                            )
+                            (500, status(500, "InternalError"))
                         } else if method == http::Method::GET {
                             match server.lease.lock().unwrap().clone() {
                                 Some(lease) => (200, lease),
-                                None => (
-                                    404,
-                                    json!({
-                                        "apiVersion": "v1",
-                                        "kind": "Status",
-                                        "status": "Failure",
-                                        "message": "not found",
-                                        "reason": "NotFound",
-                                        "code": 404,
-                                    }),
-                                ),
+                                None => (404, status(404, "NotFound")),
                             }
                         } else {
                             let write_started = server.write_started.lock().unwrap().take();
@@ -697,9 +730,22 @@ mod tests {
                                 write_started.send(()).unwrap();
                                 tokio::task::yield_now().await;
                             }
-                            let lease: Value = serde_json::from_slice(&bytes).unwrap();
-                            *server.lease.lock().unwrap() = Some(lease.clone());
-                            (200, lease)
+                            let mut lease: Value = serde_json::from_slice(&bytes).unwrap();
+                            let mut stored = server.lease.lock().unwrap();
+                            let current = stored.as_ref().map_or(0, resource_version);
+                            // like the API server, a write which names a
+                            // resource version only applies to that version
+                            let expected = &lease["metadata"]["resourceVersion"];
+                            if method == http::Method::PUT && stored.is_none() {
+                                (404, status(404, "NotFound"))
+                            } else if expected.is_null() || resource_version(&lease) == current {
+                                lease["metadata"]["resourceVersion"] =
+                                    json!((current + 1).to_string());
+                                *stored = Some(lease.clone());
+                                (200, lease)
+                            } else {
+                                (409, status(409, "Conflict"))
+                            }
                         };
                     let response = http::Response::builder()
                         .status(status)
@@ -906,6 +952,123 @@ mod tests {
         assert_eq!(outcome, LeaseOutcome::Lost);
         // the tick after the failed attempt falls past the deadline
         assert_eq!(held_for, renew_deadline);
+    }
+
+    #[test]
+    fn renewals_do_not_read_the_lease() {
+        let server = LeaseServer::default();
+        let retry_period = Duration::from_millis(10);
+        let renewals = block_on(async {
+            server
+                .leader_election()
+                .with_retry_period(retry_period)
+                .with_lease(future::pending::<()>(), async {
+                    let acquired = server.requests.lock().unwrap().len();
+                    tokio::time::sleep(retry_period * 10).await;
+                    server.requests.lock().unwrap().split_off(acquired)
+                })
+                .await
+        });
+        let LeaseOutcome::Completed(renewals) = renewals else {
+            panic!("lost the lease");
+        };
+        assert!(!renewals.is_empty());
+        assert!(renewals.iter().all(|method| method == http::Method::PUT));
+    }
+
+    #[test]
+    fn renewal_reads_the_lease_after_a_conflict() {
+        let server = LeaseServer::default();
+        let renew_deadline = Duration::from_millis(500);
+        let outcome = block_on(async {
+            server
+                .leader_election()
+                .with_renew_deadline(renew_deadline)
+                .with_retry_period(Duration::from_millis(400))
+                .with_lease(future::pending::<()>(), async {
+                    server.set_holder("us");
+                    let conflicted = server.requests.lock().unwrap().len();
+                    // outlasts the renew deadline, which only a read in the
+                    // conflicting attempt can extend: the next tick is past it
+                    tokio::time::sleep(renew_deadline + Duration::from_millis(100)).await;
+                    server.requests.lock().unwrap().split_off(conflicted)
+                })
+                .await
+        });
+        let LeaseOutcome::Completed(requests) = outcome else {
+            panic!("lost the lease");
+        };
+        assert_eq!(
+            requests[..3],
+            [http::Method::PUT, http::Method::GET, http::Method::PUT]
+        );
+    }
+
+    #[test]
+    fn renewal_does_not_recreate_a_deleted_lease() {
+        let server = LeaseServer::default();
+        let retry_period = Duration::from_millis(400);
+        let (outcome, held_for) = block_on(async {
+            let acquiring = Instant::now();
+            let outcome = server
+                .leader_election()
+                .with_renew_deadline(Duration::from_millis(500))
+                .with_retry_period(retry_period)
+                .with_lease(future::pending::<()>(), async {
+                    *server.lease.lock().unwrap() = None;
+                    future::pending::<()>().await
+                })
+                .await;
+            (outcome, acquiring.elapsed())
+        });
+        assert_eq!(outcome, LeaseOutcome::Lost);
+        assert!(server.lease.lock().unwrap().is_none());
+        // noticed by the first renewal, not at the renew deadline
+        assert_eq!(held_for, retry_period);
+    }
+
+    #[test]
+    fn renewal_reads_the_lease_after_a_hung_write() {
+        let server = LeaseServer::default();
+        let renew_deadline = Duration::from_millis(500);
+        let outcome = block_on(async {
+            server
+                .leader_election()
+                .with_renew_deadline(renew_deadline)
+                .with_retry_period(Duration::from_millis(100))
+                .with_lease(future::pending::<()>(), async {
+                    server.requests.lock().unwrap().clear();
+                    *server.hang_next.lock().unwrap() = true;
+                    tokio::time::sleep(renew_deadline).await;
+                    server.requests.lock().unwrap()[..3].to_vec()
+                })
+                .await
+        });
+        assert_eq!(
+            outcome,
+            LeaseOutcome::Completed(vec![
+                http::Method::PUT,
+                http::Method::GET,
+                http::Method::PUT
+            ])
+        );
+    }
+
+    #[test]
+    fn renewal_does_not_overwrite_another_holder() {
+        let server = LeaseServer::default();
+        let outcome = block_on(async {
+            server
+                .leader_election()
+                .with_retry_period(Duration::from_millis(10))
+                .with_lease(future::pending::<()>(), async {
+                    server.set_holder("them");
+                    future::pending::<()>().await
+                })
+                .await
+        });
+        assert_eq!(outcome, LeaseOutcome::Lost);
+        assert_eq!(server.holder(), Some("them".to_owned()));
     }
 
     #[test]
