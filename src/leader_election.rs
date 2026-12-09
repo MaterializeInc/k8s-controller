@@ -1,7 +1,7 @@
 use std::error::Error as _;
 use std::future::Future;
 use std::pin::pin;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use futures::FutureExt;
 use futures::future::{self, Either};
@@ -11,8 +11,12 @@ use k8s_openapi::jiff::Timestamp;
 use kube::Client;
 use kube::api::{Api, ObjectMeta, PostParams};
 use rand::{RngExt, rng};
-use tokio::time::MissedTickBehavior;
+use tokio::time::{Instant, MissedTickBehavior};
 use tracing::{debug, error, info, warn};
+
+/// The wait before the second retry of a lease renewal that keeps timing
+/// out, which doubles for each retry after it.
+const MIN_TIMEOUT_BACKOFF: Duration = Duration::from_millis(100);
 
 /// Lease-based leader election, allowing multiple replicas of a controller
 /// to run while ensuring that only one of them is reconciling at a time.
@@ -111,11 +115,8 @@ impl LeaderElection {
     }
 
     /// Sets how long the leader waits for each attempt to renew the lease
-    /// before retrying. Defaults to half the difference between the renew
-    /// deadline and the retry period, which leaves time for a second
-    /// attempt after one that hangs as long as the retry period is less
-    /// than half the renew deadline. An attempt never runs past the renew
-    /// deadline, whatever this is set to.
+    /// before retrying. The default leaves time for a second attempt after
+    /// one that hangs, and an attempt never runs past the renew deadline.
     pub fn with_renew_request_timeout(mut self, renew_request_timeout: Duration) -> Self {
         self.renew_request_timeout = Some(renew_request_timeout);
         self
@@ -123,7 +124,7 @@ impl LeaderElection {
 
     fn renew_request_timeout(&self) -> Duration {
         self.renew_request_timeout
-            .unwrap_or_else(|| self.renew_deadline.saturating_sub(self.retry_period) / 2)
+            .unwrap_or((self.renew_deadline - self.retry_period) / 2)
     }
 
     /// Wait until this instance holds the lease, then run `fut` while
@@ -205,6 +206,10 @@ impl LeaderElection {
         assert!(
             self.retry_period < self.renew_deadline,
             "retry_period must be less than renew_deadline"
+        );
+        assert!(
+            !self.renew_request_timeout().is_zero(),
+            "renew_request_timeout must not be zero"
         );
         assert!(
             i32::try_from(self.lease_duration.as_secs()).is_ok(),
@@ -407,12 +412,11 @@ impl LeaderElection {
         // the first tick completes immediately, and the lease was just
         // renewed by acquiring it
         interval.tick().await;
+        let mut timeout_backoff = Duration::ZERO;
         loop {
-            // an interval (rather than a sleep) keeps renewals at a
-            // consistent cadence even when an attempt is slow, rather than
-            // eating into the renew deadline budget between attempts. the
-            // wait is bounded so that we give up at the renew deadline
-            // rather than at the first tick after it
+            // an interval (rather than a sleep) keeps a slow attempt from
+            // eating into the renew deadline budget. the wait is bounded so
+            // that we give up at the renew deadline, not the tick after it
             let remaining = self.renew_deadline.saturating_sub(last_renew.elapsed());
             if tokio::time::timeout(remaining, interval.tick())
                 .await
@@ -420,18 +424,22 @@ impl LeaderElection {
             {
                 break;
             }
+            let remaining = self.renew_deadline.saturating_sub(last_renew.elapsed());
+            // an immediate retry can land exactly on the deadline
+            if remaining.is_zero() {
+                break;
+            }
+            let started = Instant::now();
             // never let an attempt run past the renew deadline, so that a
             // hung request (the kube client's default read timeout is much
             // longer than the deadline) can't keep us acting as leader
             // after another candidate may have taken over
-            let remaining = self.renew_deadline.saturating_sub(last_renew.elapsed());
-            let started = Instant::now();
             match tokio::time::timeout(self.renew_request_timeout().min(remaining), self.renew())
                 .await
             {
                 Ok(Ok(true)) => {
                     last_renew = started;
-                    continue;
+                    timeout_backoff = Duration::ZERO;
                 }
                 Ok(Ok(false)) => {
                     warn!(
@@ -448,16 +456,21 @@ impl LeaderElection {
                         lease_name = %self.lease_name,
                         "failed to renew leadership lease",
                     );
+                    timeout_backoff = Duration::ZERO;
                 }
                 Err(_) => {
                     warn!(
                         lease_name = %self.lease_name,
                         "attempt to renew leadership lease timed out",
                     );
+                    // waiting for the next tick could leave the retry less
+                    // time than this attempt had. later retries back off so
+                    // that a short timeout can't flood the API server
+                    interval.reset_after(timeout_backoff);
+                    timeout_backoff = (timeout_backoff * 2)
+                        .max(MIN_TIMEOUT_BACKOFF)
+                        .min(self.retry_period);
                 }
-            }
-            if last_renew.elapsed() >= self.renew_deadline {
-                break;
             }
         }
         warn!(
@@ -604,6 +617,14 @@ mod tests {
         write_started: Arc<Mutex<Option<oneshot::Sender<()>>>>,
         /// Makes the next request never receive a response.
         hang_next: Arc<Mutex<bool>>,
+        /// Makes every request never receive a response.
+        hang_all: Arc<Mutex<bool>>,
+        /// Makes the next request receive its response after a delay.
+        slow_next: Arc<Mutex<Option<Duration>>>,
+        /// The methods of the requests received, in order.
+        requests: Arc<Mutex<Vec<http::Method>>>,
+        /// Makes the next request receive an internal server error.
+        fail_next: Arc<Mutex<bool>>,
     }
 
     impl LeaseServer {
@@ -630,36 +651,56 @@ mod tests {
             let service = tower::service_fn(move |req: http::Request<Body>| {
                 let server = server.clone();
                 async move {
-                    if std::mem::take(&mut *server.hang_next.lock().unwrap()) {
+                    let method = req.method().clone();
+                    server.requests.lock().unwrap().push(method.clone());
+                    if std::mem::take(&mut *server.hang_next.lock().unwrap())
+                        || *server.hang_all.lock().unwrap()
+                    {
                         future::pending::<()>().await;
                     }
-                    let method = req.method().clone();
+                    let slow = server.slow_next.lock().unwrap().take();
+                    if let Some(slow) = slow {
+                        tokio::time::sleep(slow).await;
+                    }
                     let bytes = req.into_body().collect_bytes().await.unwrap();
-                    let (status, response) = if method == http::Method::GET {
-                        match server.lease.lock().unwrap().clone() {
-                            Some(lease) => (200, lease),
-                            None => (
-                                404,
+                    let (status, response) =
+                        if std::mem::take(&mut *server.fail_next.lock().unwrap()) {
+                            (
+                                500,
                                 json!({
                                     "apiVersion": "v1",
                                     "kind": "Status",
                                     "status": "Failure",
-                                    "message": "not found",
-                                    "reason": "NotFound",
-                                    "code": 404,
+                                    "message": "internal error",
+                                    "reason": "InternalError",
+                                    "code": 500,
                                 }),
-                            ),
-                        }
-                    } else {
-                        let write_started = server.write_started.lock().unwrap().take();
-                        if let Some(write_started) = write_started {
-                            write_started.send(()).unwrap();
-                            tokio::task::yield_now().await;
-                        }
-                        let lease: Value = serde_json::from_slice(&bytes).unwrap();
-                        *server.lease.lock().unwrap() = Some(lease.clone());
-                        (200, lease)
-                    };
+                            )
+                        } else if method == http::Method::GET {
+                            match server.lease.lock().unwrap().clone() {
+                                Some(lease) => (200, lease),
+                                None => (
+                                    404,
+                                    json!({
+                                        "apiVersion": "v1",
+                                        "kind": "Status",
+                                        "status": "Failure",
+                                        "message": "not found",
+                                        "reason": "NotFound",
+                                        "code": 404,
+                                    }),
+                                ),
+                            }
+                        } else {
+                            let write_started = server.write_started.lock().unwrap().take();
+                            if let Some(write_started) = write_started {
+                                write_started.send(()).unwrap();
+                                tokio::task::yield_now().await;
+                            }
+                            let lease: Value = serde_json::from_slice(&bytes).unwrap();
+                            *server.lease.lock().unwrap() = Some(lease.clone());
+                            (200, lease)
+                        };
                     let response = http::Response::builder()
                         .status(status)
                         .header("content-type", "application/json")
@@ -719,7 +760,7 @@ mod tests {
     }
 
     #[test]
-    fn with_lease_gives_up_at_renew_deadline_after_hung_renew_request() {
+    fn with_lease_retries_right_after_hung_renew_request() {
         let server = LeaseServer::default();
         let retry_period = Duration::from_millis(400);
         let outcome = block_on(async {
@@ -729,13 +770,142 @@ mod tests {
                 .with_retry_period(retry_period)
                 .with_lease(future::pending::<()>(), async {
                     *server.hang_next.lock().unwrap() = true;
-                    // outlasts the tick after the hung attempt, which falls
-                    // past the deadline and must not be waited for
+                    // the tick after the hung attempt falls past the deadline
+                    tokio::time::sleep(retry_period * 2).await;
+                })
+                .await
+        });
+        assert_eq!(outcome, LeaseOutcome::Completed(()));
+    }
+
+    #[test]
+    fn with_lease_backs_off_after_repeated_renew_timeouts() {
+        let server = LeaseServer::default();
+        let outcome = block_on(async {
+            server
+                .leader_election()
+                .with_renew_deadline(Duration::from_secs(3))
+                .with_retry_period(Duration::from_millis(500))
+                .with_renew_request_timeout(Duration::from_millis(10))
+                .with_lease(future::pending::<()>(), async {
+                    server.requests.lock().unwrap().clear();
+                    *server.hang_all.lock().unwrap() = true;
+                    future::pending::<()>().await
+                })
+                .await
+        });
+        assert_eq!(outcome, LeaseOutcome::Lost);
+        // an immediate retry, three doubling waits, then three at the cap
+        assert_eq!(server.requests.lock().unwrap().len(), 8);
+    }
+
+    /// Hangs a renewal, lets the retry fail or succeed, then hangs another
+    /// and returns whether that one was retried right away.
+    fn retries_right_after_timeout_following(error: bool) -> bool {
+        let server = LeaseServer::default();
+        let renew_request_timeout = Duration::from_secs(1);
+        let retry_period = Duration::from_secs(2);
+        block_on(async {
+            let outcome = server
+                .leader_election()
+                .with_retry_period(retry_period)
+                .with_renew_request_timeout(renew_request_timeout)
+                .with_lease(future::pending::<()>(), async {
+                    *server.hang_next.lock().unwrap() = true;
+                    *server.fail_next.lock().unwrap() = error;
+                    tokio::time::sleep(retry_period * 2).await;
+                    server.requests.lock().unwrap().clear();
+                    *server.hang_next.lock().unwrap() = true;
+                    // the hung renewal starts a retry period after the first
+                    // retry, so this ends between an immediate and a
+                    // backed-off retry
+                    tokio::time::sleep(renew_request_timeout * 2 + MIN_TIMEOUT_BACKOFF / 2).await;
+                    server.requests.lock().unwrap().len() > 1
+                })
+                .await;
+            let LeaseOutcome::Completed(retried) = outcome else {
+                panic!("lost the lease");
+            };
+            retried
+        })
+    }
+
+    #[test]
+    fn with_lease_resets_timeout_backoff_after_renewing() {
+        assert!(retries_right_after_timeout_following(false));
+    }
+
+    #[test]
+    fn with_lease_resets_timeout_backoff_after_failed_renew_request() {
+        assert!(retries_right_after_timeout_following(true));
+    }
+
+    #[test]
+    fn with_lease_renews_once_after_slow_renew_request() {
+        let server = LeaseServer::default();
+        let retry_period = Duration::from_millis(100);
+        let outcome = block_on(async {
+            server
+                .leader_election()
+                .with_renew_deadline(Duration::from_secs(1))
+                .with_retry_period(retry_period)
+                .with_lease(future::pending::<()>(), async {
+                    server.requests.lock().unwrap().clear();
+                    // the response arrives after two more ticks were missed
+                    *server.slow_next.lock().unwrap() = Some(retry_period * 5 / 2);
+                    tokio::time::sleep(retry_period * 39 / 10).await;
+                    let requests = server.requests.lock().unwrap();
+                    let writes = requests
+                        .iter()
+                        .filter(|method| *method == http::Method::PUT);
+                    writes.count()
+                })
+                .await
+        });
+        // the slow renewal, and a single one to catch up
+        assert_eq!(outcome, LeaseOutcome::Completed(2));
+    }
+
+    #[test]
+    fn with_lease_gives_up_at_renew_deadline_after_hung_renew_request() {
+        let server = LeaseServer::default();
+        let renew_deadline = Duration::from_millis(500);
+        let retry_period = Duration::from_millis(400);
+        let outcome = block_on(async {
+            server
+                .leader_election()
+                .with_renew_deadline(renew_deadline)
+                .with_retry_period(retry_period)
+                .with_renew_request_timeout(renew_deadline)
+                .with_lease(future::pending::<()>(), async {
+                    *server.hang_next.lock().unwrap() = true;
                     tokio::time::sleep(retry_period * 2).await;
                 })
                 .await
         });
         assert_eq!(outcome, LeaseOutcome::Lost);
+    }
+
+    #[test]
+    fn with_lease_gives_up_at_renew_deadline_after_failed_renew_request() {
+        let server = LeaseServer::default();
+        let renew_deadline = Duration::from_millis(500);
+        let (outcome, held_for) = block_on(async {
+            let acquiring = Instant::now();
+            let outcome = server
+                .leader_election()
+                .with_renew_deadline(renew_deadline)
+                .with_retry_period(Duration::from_millis(400))
+                .with_lease(future::pending::<()>(), async {
+                    *server.fail_next.lock().unwrap() = true;
+                    future::pending::<()>().await
+                })
+                .await;
+            (outcome, acquiring.elapsed())
+        });
+        assert_eq!(outcome, LeaseOutcome::Lost);
+        // the tick after the failed attempt falls past the deadline
+        assert_eq!(held_for, renew_deadline);
     }
 
     #[test]

@@ -11,9 +11,11 @@
 
 * Each attempt to renew the leadership lease times out after half the
   difference between the renew deadline and the retry period by default,
-  rather than only at the renew deadline, so a hung request no longer costs
-  the leader its only chance to renew (provided the retry period is less
-  than half the renew deadline).
+  rather than only at the renew deadline, and is retried right away, so a
+  hung request no longer costs the leader its only chance to renew. Further
+  retries back off, up to the retry period.
+* After a renewal that takes longer than the retry period, the leader
+  renews once to catch up, rather than once for every retry period missed.
 
 ### Fixed
 

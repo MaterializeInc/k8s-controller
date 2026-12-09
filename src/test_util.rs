@@ -175,6 +175,7 @@ fn created_name(metadata: &Value, suffix: usize) -> Result<String, String> {
 pub fn block_on<F: Future>(fut: F) -> F::Output {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
+        .start_paused(true)
         .build()
         .unwrap()
         .block_on(fut)
