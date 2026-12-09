@@ -2,6 +2,26 @@
 
 ## Unreleased
 
+### Added
+
+* `LeaderElection::with_renew_request_timeout`, bounding each attempt to
+  renew the leadership lease.
+
+### Changed
+
+* Each attempt to renew the leadership lease times out after half the
+  difference between the renew deadline and the retry period by default,
+  rather than only at the renew deadline, and is retried right away, so a
+  hung request no longer costs the leader its only chance to renew. Further
+  retries back off, up to the retry period.
+* After a renewal that takes longer than the retry period, the leader
+  renews once to catch up, rather than once for every retry period missed.
+
+### Fixed
+
+* The leader gives up leadership at the renew deadline, rather than at the
+  first renewal attempt after it.
+
 ## [0.17.0](https://github.com/MaterializeInc/k8s-controller/compare/v0.16.0...v0.17.0) - 2026-12-01
 
 ### Fixed
