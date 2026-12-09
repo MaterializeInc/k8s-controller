@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+## [0.17.1](https://github.com/MaterializeInc/k8s-controller/compare/v0.17.0...v0.17.1) - 2026-12-09
+
+### Fixed
+
+- bound the release of the lease when with_lease completes
+
+### Other
+
+- renew the leadership lease without reading it first
+- retry a timed out lease renewal right away
+- add a configurable lease renewal request timeout
+
 ### Added
 
 * `LeaderElection::with_renew_request_timeout`, bounding each attempt to

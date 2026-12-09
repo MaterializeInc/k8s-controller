@@ -893,7 +893,7 @@ dependencies = [
 
 [[package]]
 name = "k8s-controller"
-version = "0.17.0"
+version = "0.17.1"
 dependencies = [
  "async-trait",
  "futures",
